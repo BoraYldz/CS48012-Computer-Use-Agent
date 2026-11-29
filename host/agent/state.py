@@ -57,6 +57,7 @@ class AgentState(TypedDict, total=False):
     current: int                                     # index of the next subgoal
     history: Annotated[list[Step], append_or_reset]
     findings: Annotated[list[str], append_or_reset]  # worker summaries
+    reports: dict[str, str]                          # latest final report per subgoal (handoff to later ones)
     checks: dict[str, CheckResult]
     lessons: list[Lesson]                            # Reflexion memory, one run only
     attempt: int                                     # trial index, 0-based

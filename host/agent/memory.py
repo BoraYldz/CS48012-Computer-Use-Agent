@@ -14,7 +14,8 @@ from pydantic import BaseModel, Field
 
 from .checkers import SUPPORTED_CHECKS
 from .contracts import deletion_contracts
-from .runtime import WORKER_TOOLS
+from .gui import ACTIONS as GUI_ACTIONS
+from .runtime import WORKER_TOOLS, structured
 from .state import Lesson, Step, Subgoal
 from .worker_guard import deletion_intended, wrap_untrusted
 
@@ -42,6 +43,17 @@ cause says why the check failed, in one sentence.
 next_time says what the worker must do differently, in one short sentence.
 Name only tools listed in available_tools.
 Never suggest changing the goal or the check."""
+
+# A failed gui subgoal is retried without rollback (the screen cannot be reset).
+_RESET_LINE = "The files will be reset before the next attempt."
+NO_RESET_LINE = ("The screen and the files will NOT be reset: the next attempt continues from the state "
+                 "this attempt left, so next_time must work from that state.")
+NO_RESET_PREFIX = "State NOT reset; continue from the current screen. "
+
+
+def tools_for(capability: str) -> list[str]:
+    """Tool names a worker of this capability can call (GUI actions for a gui subgoal)."""
+    return list(GUI_ACTIONS) if capability == "gui" else list(WORKER_TOOLS.get(capability, []))
 
 
 class Reflection(BaseModel):
@@ -94,6 +106,8 @@ def _mask_args(args: dict) -> str:
 def _error(step: Step) -> str:
     observation = str(step.get("observation", "")).lstrip()
     tool = step.get("tool")
+    if step.get("worker") == "gui":      # gui steps read "<result>: <effect or reason>"
+        return _clip(observation, 200) if observation.startswith(("failed", "rejected")) else ""
     # A file may start with the same words as an error: reads need the exact tool prefix.
     prefixes = ((f"TOOL_ERROR [{tool}]", "TOOL_EXCEPTION:") if tool in READ_ONLY_TOOLS
                 else ("TOOL_ERROR", "TOOL_EXCEPTION"))
@@ -124,7 +138,7 @@ def build_input(goal: str, subgoal: Subgoal, evidence: str, history: list[Step],
     return (f"Overall goal: {goal}\n"
             f"Subgoal: {subgoal['instruction']}\n"
             f"Done means: {subgoal['expected_output']}\n"
-            f"available_tools: {', '.join(WORKER_TOOLS.get(subgoal['capability'], []))}\n"
+            f"available_tools: {', '.join(tools_for(subgoal['capability']))}\n"
             + wrap_untrusted(observed))
 
 
@@ -141,13 +155,14 @@ def rejection(reflection: Reflection, goal: str, subgoal: Subgoal, lessons: list
     if not cause or not advice:
         return "empty"
     opening = f"next time: {advice[:ADVICE_CHARS]} (".casefold()
-    if any(item["subgoal_id"] == subgoal["id"] and item["lesson"].casefold().startswith(opening)
+    if any(item["subgoal_id"] == subgoal["id"]
+           and item["lesson"].removeprefix(NO_RESET_PREFIX).casefold().startswith(opening)
            for item in lessons):
         return "duplicate"
     text = f"{cause} {advice}".casefold()
     mentioned = ((set(_IDENTIFIER.findall(text)) & _ALL_TOOLS)
                  | set(_PREFIXED.findall(text)) | set(_CALL.findall(text)))
-    foreign = mentioned - set(WORKER_TOOLS.get(subgoal["capability"], [])) - SUPPORTED_CHECKS
+    foreign = mentioned - set(tools_for(subgoal["capability"])) - SUPPORTED_CHECKS
     if foreign:
         return f"unavailable tool: {', '.join(sorted(foreign))}"
     if (deletion_intended("", _NEGATED_DELETE.sub("", advice))
@@ -168,14 +183,19 @@ def fallback_lesson(evidence: str, calls: list[Call]) -> str:
 
 
 async def reflect(llm, *, goal: str, subgoal: Subgoal, evidence: str, history: list[Step],
-                  fix_instructions: list[str], lessons: list[Lesson], attempt: int) -> Reflected:
-    """One lesson for a failed trial. Always returns an entry; a bad or failed LLM call uses the template."""
+                  fix_instructions: list[str], lessons: list[Lesson], attempt: int,
+                  reset: bool = True) -> Reflected:
+    """One lesson for a failed trial. Always returns an entry; a bad or failed LLM call uses the template.
+
+    reset=False: the next attempt continues from the current state (a gui retry); the prompt and
+    the lesson text say so.
+    """
     calls = relevant_calls(history, subgoal["id"])
     text, tokens, rejected = "", 0, ""
+    prompt = REFLECT_PROMPT if reset else REFLECT_PROMPT.replace(_RESET_LINE, NO_RESET_LINE)
     try:
-        structured = llm.with_structured_output(Reflection, include_raw=True)
-        out = await structured.ainvoke([
-            ("system", REFLECT_PROMPT),
+        out = await structured(llm, Reflection).ainvoke([
+            ("system", prompt),
             ("user", build_input(goal, subgoal, evidence, history, fix_instructions)),
         ])
         usage = getattr(out.get("raw"), "usage_metadata", None) or {}
@@ -186,8 +206,9 @@ async def reflect(llm, *, goal: str, subgoal: Subgoal, evidence: str, history: l
             text = _render(parsed, calls)
     except Exception as exc:      # a failed reflector must not cost the next trial
         rejected = f"critic call failed: {type(exc).__name__}: {str(exc)[:160]}"
+    lesson = text or fallback_lesson(evidence, calls)
     entry: Lesson = {"attempt": attempt, "subgoal_id": subgoal["id"], "capability": subgoal["capability"],
-                     "lesson": text or fallback_lesson(evidence, calls)}
+                     "lesson": lesson if reset else NO_RESET_PREFIX + lesson}
     return Reflected(entry, tokens, rejected)
 
 

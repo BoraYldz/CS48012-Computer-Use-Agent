@@ -230,7 +230,9 @@ class BlockReasonTests(unittest.TestCase):
 
     def test_reasons(self):
         self.assertEqual(self.reason(), "")
-        self.assertIn("gui", self.reason(subgoals=[{"id": 0, "capability": "gui"}]))
+        self.assertIn("gui", self.reason(subgoals=[{"id": 0, "capability": "gui"}, {"id": 1, "capability": "files"}],
+                                         current=1, checks={"1": {"status": "fail", "evidence": "e"}},
+                                         step_counts={"1": 1}))
         self.assertEqual(self.reason(checks={}), "no deterministic failure evidence")
         self.assertEqual(self.reason(step_counts={}), "no worker ran")
         self.assertEqual(self.reason(tokens_used=graph.MAX_TOKENS), "token cap reached")

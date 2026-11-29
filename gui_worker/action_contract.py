@@ -79,12 +79,15 @@ SCRATCHPAD_SCHEMA = {
     },
 }
 
+# Longest report a done action may return (values read from the screen for later steps).
+REPORT_CHARS = 1000
+
 # Structured Outputs requires an object at the root; alternatives go inside its action property.
 ACTION_SCHEMA = {
     # The reply has one action object, explanatory text and the model's working notes.
     "type": "object", "additionalProperties": False,
     # All keys must exist; explanation may be null when no explanation is needed.
-    "required": ["action", "explanation", "scratchpad", "applied_lessons"],
+    "required": ["action", "explanation", "scratchpad", "applied_lessons", "report"],
     # Keep metadata separate from the actual arguments sent to the desktop dispatcher.
     "properties": {
         # anyOf means the inner object must match one of the supported action shapes below.
@@ -95,6 +98,8 @@ ACTION_SCHEMA = {
         "scratchpad": SCRATCHPAD_SCHEMA,
         # Ids of stored lessons that shaped this action; their run outcomes update memory.py.
         "applied_lessons": {"type": "array", "maxItems": 5, "items": {"type": "string", "maxLength": 12}},
+        # With done: the information the goal asked to read and report, for the caller. Null otherwise.
+        "report": {"type": ["string", "null"], "maxLength": REPORT_CHARS},
     },
 }
 

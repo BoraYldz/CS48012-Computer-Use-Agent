@@ -73,18 +73,64 @@ def plan_fastpath_enabled() -> bool:
     return os.getenv("PLAN_FASTPATH", "off").strip().lower() in {"1", "true", "on", "yes"}
 
 
+# A role without its own setting uses its parent's, then the global LLM_* / DEFAULT_MODEL value.
+# files/sheet are the per-capability workers; reflector writes Reflexion lessons.
+ROLE_PARENT = {"files": "worker", "sheet": "worker", "reflector": "critic"}
+MODEL_ROLES = ("planner", "worker", "files", "sheet", "critic", "reflector")
+_DEFAULTS = {"MODEL": ("DEFAULT_MODEL", "qwen3:8b"), "BASE_URL": ("LLM_BASE_URL", "http://localhost:11434/v1"),
+             "API_KEY": ("LLM_API_KEY", "ollama")}
+
+
+def role_setting(role: str, suffix: str, default: str = "") -> str:
+    """<ROLE>_<SUFFIX>, else the parent role's, else the global fallback (LLM_*), else default."""
+    current = role
+    while current:
+        value = os.getenv(f"{current.upper()}_{suffix}", "").strip()
+        if value:
+            return value
+        current = ROLE_PARENT.get(current)
+    if suffix in _DEFAULTS:
+        name, fallback = _DEFAULTS[suffix]
+        return os.getenv(name, fallback)
+    return default
+
+
+def model_role(role: str) -> str:
+    """The role name to build: a child role (files, sheet, reflector) only when one of its own
+    variables is set, so existing configs and test fakes keep seeing worker/critic."""
+    if role in ROLE_PARENT and not any(os.getenv(f"{role.upper()}_{s}", "").strip()
+                                       for s in ("MODEL", "BASE_URL", "API_KEY", "MAX_TOKENS",
+                                                 "REASONING_EFFORT")):
+        return ROLE_PARENT[role]
+    return role
+
+
+def is_ollama(base_url: str) -> bool:
+    return "11434" in base_url
+
+
+def structured(llm, schema):
+    """llm.with_structured_output(schema, include_raw=True) for any endpoint.
+
+    OpenAI's default (strict json_schema) rejects our schemas (optional fields with defaults,
+    free-form objects), so non-Ollama endpoints use tool calling; Ollama keeps the default.
+    """
+    base = str(getattr(llm, "openai_api_base", "") or "")
+    extra = {"method": "function_calling"} if base and not is_ollama(base) else {}
+    return llm.with_structured_output(schema, include_raw=True, **extra)
+
+
 def unload_models() -> None:
     """Ask a local Ollama server to evict our models now (keep_alive=0); no-op otherwise.
 
     Ollama otherwise keeps the model resident for OLLAMA_KEEP_ALIVE (default 5 min).
     """
-    base = os.getenv("LLM_BASE_URL", "http://localhost:11434/v1")
-    if "11434" not in base:
-        return
-    root = base.split("/v1")[0]
-    names = {os.getenv(f"{r}_MODEL", os.getenv("DEFAULT_MODEL", "qwen3:8b"))
-             for r in ("PLANNER", "WORKER", "CRITIC")}
-    for name in names:
+    targets = set()
+    for role in MODEL_ROLES:
+        base = role_setting(role, "BASE_URL")
+        if is_ollama(base):
+            targets.add((base.split("/v1")[0], role_setting(role, "MODEL")))
+    for root, name in targets:
         try:
             httpx.post(f"{root}/api/generate", json={"model": name, "keep_alive": 0}, timeout=5)
         except Exception:
@@ -103,32 +149,44 @@ class ToolBackend(Protocol):
 def model(role: str, temperature: float | None = None, seed_offset: int = 0) -> ChatOpenAI:
     """Build a role-specific model client for any OpenAI-compatible endpoint.
 
+    Each role reads <ROLE>_MODEL, <ROLE>_BASE_URL, <ROLE>_API_KEY, <ROLE>_MAX_TOKENS and
+    <ROLE>_REASONING_EFFORT; files/sheet fall back to WORKER_*, reflector to CRITIC_*, then LLM_*.
     The planner has a completion cap (PLANNER_MAX_TOKENS, default 3000): a plan is ~1-2k tokens, so a
     runaway generation is cut off and retried instead of hanging for minutes.
     """
-    name = os.getenv(f"{role.upper()}_MODEL", os.getenv("DEFAULT_MODEL", "qwen3:8b"))
-    base_url = os.getenv("LLM_BASE_URL", "http://localhost:11434/v1")
+    name = role_setting(role, "MODEL")
+    base_url = role_setting(role, "BASE_URL")
+    ollama = is_ollama(base_url)
     kwargs = {
         "model": name,
         "base_url": base_url,
-        "api_key": os.getenv("LLM_API_KEY", "ollama"),
+        "api_key": role_setting(role, "API_KEY"),
         "temperature": float(os.getenv("LLM_TEMPERATURE", "0")) if temperature is None else temperature,
     }
     extra_body = {}
-    cap = os.getenv(f"{role.upper()}_MAX_TOKENS", "3000" if role == "planner" else "")
+    cap = role_setting(role, "MAX_TOKENS", "3000" if role == "planner" else "")
     if cap.strip():
         kwargs["max_tokens"] = int(cap)
         # langchain-openai sends max_tokens as "max_completion_tokens", which Ollama ignores;
         # without this the cap never applied and a runaway plan filled the whole context.
-        extra_body["max_tokens"] = int(cap)
+        # OpenAI reasoning models reject max_tokens, so this copy goes to Ollama only.
+        if ollama:
+            extra_body["max_tokens"] = int(cap)
     if os.getenv("LLM_SEED", "").strip():   # eval sets one seed per run so pass^k uses independent samples
         kwargs["seed"] = int(os.environ["LLM_SEED"]) + seed_offset
     # Current Ollama versions expose Qwen3's thinking switch most reliably on
     # the native /api/chat endpoint. Its /v1 compatibility behavior has varied;
     # use the OpenAI-compatible reasoning_effort hint when configured, and keep
     # the prompts concise for worker calls as an additional practical safeguard.
-    if ("11434" in base_url and os.getenv("OLLAMA_THINKING", "false").lower() in {"0", "false", "no"}):
+    if ollama and os.getenv("OLLAMA_THINKING", "false").lower() in {"0", "false", "no"}:
         extra_body["reasoning_effort"] = "none"
+    effort = role_setting(role, "REASONING_EFFORT")
+    if effort and not ollama:
+        kwargs["reasoning_effort"] = effort
+    if not ollama:
+        # OpenAI refuses tool calls (our structured output) together with reasoning_effort on
+        # /v1/chat/completions; the Responses API accepts both.
+        kwargs["use_responses_api"] = True
     if extra_body:
         kwargs["extra_body"] = extra_body
     return ChatOpenAI(**kwargs)

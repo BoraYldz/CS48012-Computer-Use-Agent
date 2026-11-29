@@ -29,3 +29,9 @@ host/runs/
 Thumbs.db
 .vscode/
 .idea/
+
+# Local sandbox run outputs
+host/local_sandbox/Out/
+
+# Office lock files
+~$*
