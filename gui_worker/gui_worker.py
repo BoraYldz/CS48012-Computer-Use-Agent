@@ -110,7 +110,7 @@ MESSAGE_FIELD_WORDS = re.compile(r"\b(message|comment|reply|chat|tweet|mesaj|yor
 # command such as "Delete", so a search result titled "How to delete a file" does not pause the run.
 ACTION_CONTROL_TYPES = {"Button", "MenuItem", "SplitButton"}
 # After this many reviewer rejections of "done", the run ends as done_rejected.
-MAX_DONE_REJECTIONS = 2
+MAX_DONE_REJECTIONS = 3
 
 
 def _label_parts(label):
@@ -513,7 +513,10 @@ def run_gui_task(goal, planner, *, execute=False, max_steps=3,
             if (action is not None and feedback is None and action["action"] == "done" and execute
                     and verify_done is not None):
                 stage = "done_check"
-                check = verify_done(goal, observation, history)
+                # The reviewer also checks any values the agent reports against the screen.
+                stated = decision.get("report")
+                check = (verify_done(goal, observation, history, report=stated) if stated
+                         else verify_done(goal, observation, history))
                 tokens += check.get("tokens_used") or 0
                 log({"event": "done_check", "step": step, **check})
                 result.setdefault("done_checks", []).append(
@@ -521,8 +524,10 @@ def run_gui_task(goal, planner, *, execute=False, max_steps=3,
                 if check.get("goal_met") is False:
                     result["done_rejections"] = result.get("done_rejections", 0) + 1
                     feedback = {"status": "rejected", "error_code": "done_not_verified",
-                                "reason": ("A separate reviewer compared the screen with the goal: "
-                                           f"{check.get('missing')}. Fix this, then return done again.")[:300],
+                                # The advice comes first: the history shows the agent only 200 characters.
+                                "reason": ("Done rejected. If what is missing is not on the screen, scroll to it "
+                                           "first; never guess a value. Reviewer: "
+                                           f"{check.get('missing')}")[:300],
                                 "partial_effects_possible": False}
                     if result["done_rejections"] >= MAX_DONE_REJECTIONS:
                         record["outcome"] = feedback
@@ -534,6 +539,8 @@ def run_gui_task(goal, planner, *, execute=False, max_steps=3,
 
             if action is not None and feedback is None and action["action"] in ("done", "blocked"):
                 result["status"] = "needs_verification" if action["action"] == "done" else "blocked"
+                if action["action"] == "done" and decision.get("report"):
+                    result["report"] = decision["report"]
                 if "reason" in action:
                     result["reason"] = action["reason"]
                 break

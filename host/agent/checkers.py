@@ -82,6 +82,9 @@ CHECKS_BY_CAPABILITY = {
     },
 }
 SUPPORTED_CHECKS = set().union(*CHECKS_BY_CAPABILITY.values())
+# The GUI worker can create or download any file in the allowed root (a page saved as text, an
+# .xlsx saved from Excel), so every file and workbook postcondition applies to its subgoals.
+CHECKS_BY_CAPABILITY["gui"] = set(SUPPORTED_CHECKS)
 # Common Finder/Explorer metadata can remain in an otherwise empty folder after
 # moving every user file. Treat these as system noise, not user content.
 _IGNORABLE_DIRECTORY_METADATA = {".ds_store", "thumbs.db", "desktop.ini"}

@@ -31,7 +31,8 @@ def check_independent_reflector(actor_provider, actor_model, reflect_provider, r
 # @contextmanager makes this generator usable as: with open_backend(...) as backend.
 @contextmanager
 # Callers choose a provider and model; credentials are always read locally.
-def open_backend(provider, model):
+# timeout: seconds per request. 20 s suits one action; a reasoning reviewer needs longer.
+def open_backend(provider, model, timeout=20.0):
     # Validate the provider before reading credentials or constructing an HTTP client.
     if provider not in API_KEY_NAMES:
         # This message contains only our own fixed text, never credential values.
@@ -50,7 +51,7 @@ def open_backend(provider, model):
         from openai import OpenAI
         # Pin the official API destination and disable automatic retries to bound spending.
         with OpenAI(api_key=key, base_url="https://api.openai.com/v1",
-                    timeout=20.0, max_retries=0) as client:
+                    timeout=timeout, max_retries=0) as client:
             # Give the caller a planner-compatible backend while the HTTP client is open.
             yield OpenAIBackend(client, model)
     # Preserve the original Gemini behavior when a caller explicitly selects that provider.
@@ -61,7 +62,7 @@ def open_backend(provider, model):
         from google.genai import types
         # One attempt keeps Gemini calls bounded just like the OpenAI configuration.
         with genai.Client(api_key=key, vertexai=False,
-                          http_options=types.HttpOptions(timeout=20_000,
+                          http_options=types.HttpOptions(timeout=int(timeout * 1000),
                               retry_options=types.HttpRetryOptions(attempts=1))) as client:
             # The with-block closes this client when the worker returns or raises an error.
             yield GeminiBackend(client, model)
