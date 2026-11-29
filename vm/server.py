@@ -38,12 +38,23 @@ def _json_text(value) -> str:
     return json.dumps(value, ensure_ascii=False, default=str)
 
 
-def _sha256(path: Path) -> str:
+def _sha256(path: Path) -> str | None:
+    """SHA-256 of a file, or None if it cannot be read (e.g. Windows-locked NTUSER.DAT)."""
     digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(chunk)
+    try:
+        with path.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(chunk)
+    except OSError:
+        return None
     return digest.hexdigest()
+
+
+def _size(path: Path) -> int | None:
+    try:
+        return path.stat().st_size
+    except OSError:
+        return None
 
 
 def _p(path: str) -> Path:
@@ -74,7 +85,7 @@ def list_dir(path: str = ".", recursive: bool = False) -> str:
         result.append({
             "path": str(item.relative_to(ROOT)),
             "type": "file" if is_file else "dir",
-            "size": item.stat().st_size if is_file else None,
+            "size": _size(item) if is_file else None,
             "sha256": _sha256(item) if is_file else None,
         })
     return _json_text(result)
