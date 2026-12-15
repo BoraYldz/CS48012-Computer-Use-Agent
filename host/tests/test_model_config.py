@@ -79,8 +79,18 @@ class EndpointTests(unittest.TestCase):
 
     def test_planner_default_cap(self):
         with env():
-            self.assertEqual(model("planner").max_tokens, 3000)
+            self.assertEqual(model("planner").max_tokens, 4000)
             self.assertIsNone(model("worker").max_tokens)
+
+    def test_planner_retry_and_timeout_budgets(self):
+        with env():
+            self.assertEqual(model("planner", max_tokens=12000).max_tokens, 12000)
+            self.assertEqual(runtime.planner_retry_tokens(), 8000)
+            self.assertEqual(runtime.planner_retry_tokens(after_timeout=True), 3000)
+            self.assertEqual(runtime.planner_timeout(4000), 245.0)
+            self.assertEqual(runtime.planner_timeout(8000), 445.0)
+        with env(PLANNER_TIMEOUT_SECONDS="60"):
+            self.assertEqual(runtime.planner_timeout(8000), 60.0)
 
     def test_structured_output_uses_tool_calling_off_ollama(self):
         seen = []

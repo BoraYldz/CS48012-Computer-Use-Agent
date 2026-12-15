@@ -119,6 +119,26 @@ def structured(llm, schema):
     extra = {"method": "function_calling"} if base and not is_ollama(base) else {}
     return llm.with_structured_output(schema, include_raw=True, **extra)
 
+def planner_max_tokens() -> int:
+    return int(role_setting("planner", "MAX_TOKENS", "4000"))
+
+
+def planner_retry_tokens(after_timeout: bool = False) -> int:
+    """Budget for the planner retry. After a timeout the plan was probably a runaway: go smaller.
+    After a length cut-off the plan was probably real: go bigger (bounded)."""
+    base = planner_max_tokens()
+    if after_timeout:
+        return min(base, 3000)
+    return max(base, min(int(os.getenv("PLANNER_RETRY_MAX_TOKENS", "8000")), 2 * base))
+
+def planner_timeout(cap: int) -> float:
+    """Seconds allowed for one planner call. An explicit PLANNER_TIMEOUT_SECONDS always wins;
+    otherwise the limit grows with the token budget so the cap can bind before the clock does."""
+    explicit = os.getenv("PLANNER_TIMEOUT_SECONDS", "").strip()
+    if explicit:
+        return max(30.0, float(explicit))
+    return max(240.0, 45.0 + cap / float(os.getenv("PLANNER_TOKENS_PER_SEC", "20")))
+
 
 def unload_models() -> None:
     """Ask a local Ollama server to evict our models now (keep_alive=0); no-op otherwise.
@@ -146,7 +166,8 @@ class ToolBackend(Protocol):
     async def call(self, name: str, **args): ...
 
 
-def model(role: str, temperature: float | None = None, seed_offset: int = 0) -> ChatOpenAI:
+def model(role: str, temperature: float | None = None, seed_offset: int = 0,
+          max_tokens: int | None = None) -> ChatOpenAI:
     """Build a role-specific model client for any OpenAI-compatible endpoint.
 
     Each role reads <ROLE>_MODEL, <ROLE>_BASE_URL, <ROLE>_API_KEY, <ROLE>_MAX_TOKENS and
@@ -164,7 +185,7 @@ def model(role: str, temperature: float | None = None, seed_offset: int = 0) -> 
         "temperature": float(os.getenv("LLM_TEMPERATURE", "0")) if temperature is None else temperature,
     }
     extra_body = {}
-    cap = role_setting(role, "MAX_TOKENS", "3000" if role == "planner" else "")
+    cap = str(max_tokens) if max_tokens else role_setting(role, "MAX_TOKENS", "4000" if role == "planner" else "")
     if cap.strip():
         kwargs["max_tokens"] = int(cap)
         # langchain-openai sends max_tokens as "max_completion_tokens", which Ollama ignores;

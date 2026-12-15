@@ -79,6 +79,7 @@ CHECKS_BY_CAPABILITY = {
         "xlsx_sheet_exists", "xlsx_values_present", "xlsx_rows_present",
         "xlsx_cell_equals", "xlsx_formula_present", "xlsx_data_row_count",
         "xlsx_aggregate_matches", "xlsx_group_aggregate_matches", "xlsx_sheets_preserved", "xlsx_csv_matches",
+        "xlsx_has_data_rows", 
     },
 }
 SUPPORTED_CHECKS = set().union(*CHECKS_BY_CAPABILITY.values())
@@ -112,7 +113,7 @@ def _row_matches(actual: list[Any], expected: list[Any]) -> bool:
 
 # ---------------------------------------------------------------- spreadsheet checks
 XLSX_EXTRA_CHECKS = {"xlsx_cell_equals", "xlsx_formula_present", "xlsx_data_row_count",
-                     "xlsx_aggregate_matches", "xlsx_group_aggregate_matches", "xlsx_sheets_preserved", "xlsx_csv_matches"}
+                     "xlsx_aggregate_matches", "xlsx_group_aggregate_matches", "xlsx_sheets_preserved", "xlsx_csv_matches", "xlsx_has_data_rows"}
 _CELL_ADDR = re.compile(r"^[A-Za-z]{1,3}[1-9]\d*$")
 
 
@@ -305,6 +306,19 @@ async def _check_xlsx_extra(vm, kind: str, a: dict[str, Any]) -> tuple[str, str]
             return _unknown(f"xlsx_cell_equals {path!r} {cell}: formula could not be computed by the verifier")
         ok, msg = _values_equal(actual, expected, float(a.get("tolerance") if a.get("tolerance") is not None else 1e-6))
         return (_pass if ok else _fail)(f"xlsx_cell_equals {path!r} {cell}: {msg}")
+
+    if kind == "xlsx_has_data_rows":
+        kw: dict[str, Any] = {"path": path, "max_rows": 5000}
+        if sheet:
+            kw["sheet"] = sheet
+        book = await vm.call("xlsx_read", **kw)
+        if not isinstance(book, dict) or not isinstance(book.get("rows"), list):
+            return _unknown(f"xlsx_has_data_rows {path!r}: xlsx_read returned an unexpected result")
+        found = sum(1 for r in book["rows"][1:] if any(v not in (None, "") for v in r))
+        if found:
+            return _pass(f"xlsx_has_data_rows {path!r} sheet {sheet!r}: {found} data row(s) below the header")
+        return _fail(f"xlsx_has_data_rows {path!r} sheet {sheet!r}: the sheet has no data rows below the header; "
+                     "the requested content was not produced")
 
     if kind == "xlsx_data_row_count":
         expected = a.get("count")

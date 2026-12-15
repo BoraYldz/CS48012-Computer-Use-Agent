@@ -15,10 +15,11 @@ from langchain_core.messages import AIMessage, HumanMessage
 from langgraph.errors import GraphRecursionError
 from langgraph.graph import END, START, StateGraph
 from langgraph.prebuilt import create_react_agent
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, create_model
+from typing import Any, cast
 
 from . import gui, memory
-from .checkers import CheckSpec, check_spec
+from .checkers import CheckAssertion, check_spec
 from .contracts import deletion_contracts, delete_allowed, describe, snapshot_deletion_contracts
 from .plan_gates import (PLAN_GAP_NOTE, drop_unrequested_deletion_checks, ground_free_text_checks,
                          neutralize_plan, precheck_named_sources, state_change_gap)
@@ -44,8 +45,9 @@ from .plan_validation import (
 from .runtime import (AGENT_MODE, AGENT_SCOPE, MAX_QUICK_FIXES, MAX_TOKENS,
                       WORKER_TOOLS, ToolBackend, RunLog, bound_move_enabled, lessons_enabled,
                       max_attempts, max_steps, model, model_role, plan_fastpath_enabled, role_setting,
-                      structured)
-from .sheet_contracts import snapshot_sheet_contract, workbook_overview
+                      structured, planner_retry_tokens, planner_timeout, planner_max_tokens)
+from .sheet_contracts import (add_data_row_requirements, add_group_aggregate_check,
+                              snapshot_sheet_contract, workbook_overview)
 from .state import AgentState, ResetList
 from .tool_output import serialize_tool_result
 from .worker_guard import (LoopDetected, LoopGuard, drop_discovery_subgoals, drop_in_place_move_checks,
@@ -184,19 +186,36 @@ When finished, briefly report what you did."""
 WORKER_PROMPTS = {"files": WORKER_PROMPT, "sheet": SHEET_WORKER_PROMPT}
 
 QUICK_FIX_PROMPT = """You are a grounded repair critic for a computer-use agent.
-Your job is to turn deterministic checker evidence into ONE narrow repair instruction.
-Do not change the user's goal, the subgoal, or its acceptance criteria. Do not suggest bypassing,
-weakening, or editing the verifier. Do not invent facts or claim that a change has already happened.
-Use only the supplied subgoal, checker evidence, and recent tool actions. If the evidence does not
-support a safe repair, say so briefly. Name only tools listed in available_tools; never invent a tool.
+Turn the deterministic checker evidence into ONE narrow repair instruction that makes the user's request genuinely true.
+The checker is only a sample of the requirements. Repair the TASK, never the check: do not suggest output whose only purpose is to pass it (headers without data, placeholder or guessed values, empty structure).
+Values must come from the tools (read, query, aggregate), not from your head. Do not change the goal, the subgoal or its acceptance criteria. Do not suggest bypassing or editing the verifier.
+Use only the supplied user_goal, subgoal, checker evidence and recent tool actions. If they do not support a safe repair, say so briefly. Name only tools listed in available_tools.
 Return one actionable instruction, maximum 500 characters."""
+
+
+_ORCHESTRATOR_ONLY = {"expected_files", "snapshot_error", "preserved_files", "preserved_sheets",
+                      "expected_ops", "allowed_paths"}
+
+PLAN_BREVITY_NOTE = ("\nKeep the plan minimal: one subgoal when one worker can do the job, "
+                     "only the checks the request itself states, and no repeated assertions.")
+
+
+# The planner only emits the fields it is told about; code fills the rest. Fewer fields = fewer tokens.
+PlannerAssertion = cast(type[BaseModel], create_model(
+    "PlannerAssertion", __config__=ConfigDict(extra="forbid"),
+    **{n: (f.annotation, f) for n, f in CheckAssertion.model_fields.items() if n not in _ORCHESTRATOR_ONLY}))
+
+
+class PlannerCheckSpec(BaseModel):
+    checks: list[PlannerAssertion] = Field(default_factory=list)  # type: ignore[valid-type]
+    rationale: str = ""
 
 
 class PlannedSubgoal(BaseModel):
     capability: str = Field(description=f"one of {ALL_CAPABILITIES}")
     instruction: str
     expected_output: str
-    check_spec: CheckSpec = Field(default_factory=CheckSpec)
+    check_spec: PlannerCheckSpec = Field(default_factory=PlannerCheckSpec)
 
 
 class Plan(BaseModel):
@@ -232,6 +251,9 @@ def _tokens(msg) -> int:
     u = getattr(msg, "usage_metadata", None) or {}
     return int(u.get("total_tokens", 0))
 
+def _finish_reason(raw) -> str:
+    return str((getattr(raw, "response_metadata", None) or {}).get("finish_reason", ""))
+
 
 class _WorkerTraceHandler(BaseCallbackHandler):
     """Capture tool calls as they happen, including calls before a step-limit stop.
@@ -251,6 +273,9 @@ class _WorkerTraceHandler(BaseCallbackHandler):
         self.pending: dict[str, dict] = {}
         self.steps: list[dict] = []
         self.callback_errors: list[str] = []
+        self.total_tokens = 0
+        self.prompt_tokens = 0
+        self.llm_calls = 0
 
     def _safe_log(self, event: str, **data):
         """Tracing must never be able to crash the agent execution graph."""
@@ -258,6 +283,17 @@ class _WorkerTraceHandler(BaseCallbackHandler):
             self.log.write(event, **data)
         except Exception as exc:  # logging is observability, not task execution
             self.callback_errors.append(f"{event}: {type(exc).__name__}: {str(exc)[:200]}")
+
+    def on_llm_end(self, response, **kwargs):
+        try:
+            for gens in response.generations:
+                for g in gens:
+                    u = getattr(getattr(g, "message", None), "usage_metadata", None) or {}
+                    self.total_tokens += int(u.get("total_tokens", 0))
+                    self.prompt_tokens += int(u.get("input_tokens", 0))
+                    self.llm_calls += 1
+        except Exception:
+            pass
 
     def on_tool_start(self, serialized, input_str, *, run_id, parent_run_id=None,
                       tags=None, metadata=None, inputs=None, **kwargs):
@@ -355,11 +391,59 @@ def _untrusted_reader(tool):
     return StructuredTool.from_function(coroutine=read, name=tool.name, description=tool.description,
                                         args_schema=tool.args_schema)
 
+def _compact_listing(tool):
+    """Worker-facing list_dir without SHA-256 (checkers call the backend directly and keep it)."""
+    from langchain_core.tools import StructuredTool
 
-async def _invoke_planner_with_diagnostics(llm, goal: str, log: RunLog, prompt: str | None = None):
+    async def listing(**kwargs) -> str:
+        out = await tool.ainvoke(kwargs)
+        text = out if isinstance(out, str) else _text(out)
+        try:
+            data = json.loads(text)
+        except ValueError:
+            return text
+        if not isinstance(data, list):
+            return text
+        return json.dumps([{k: v for k, v in e.items() if k != "sha256"} if isinstance(e, dict) else e
+                           for e in data], ensure_ascii=False)
+
+    return StructuredTool.from_function(coroutine=listing, name=tool.name, description=tool.description,
+                                        args_schema=tool.args_schema)
+
+def _strict_args(tool):
+    """Refuse arguments a tool does not have, instead of silently ignoring them (identical in direct and MCP mode)."""
+    from langchain_core.tools import StructuredTool
+
+    schema = tool.args_schema
+    if not isinstance(schema, dict):
+        try:
+            schema = schema.model_json_schema()
+        except Exception:
+            return tool
+    allowed = set((schema.get("properties") or {}).keys())
+    if not allowed:
+        return tool
+
+    async def guarded(**kwargs) -> str:
+        extra = sorted(set(kwargs) - allowed)
+        if extra:
+            return (f"TOOL_ERROR [{tool.name}]: unknown argument(s) {extra}. Valid arguments: {sorted(allowed)}. "
+                    "If this tool cannot do what you need, use a different tool.")
+        try:
+            out = await tool.ainvoke(kwargs)
+        except Exception as exc:
+            return f"TOOL_ERROR [{tool.name}]: {type(exc).__name__}: {str(exc)[:300]}"
+        return out if isinstance(out, str) else _text(out)
+
+    return StructuredTool.from_function(coroutine=guarded, name=tool.name, description=tool.description,
+                                        args_schema=schema)
+
+
+async def _invoke_planner_with_diagnostics(llm, goal: str, log: RunLog, prompt: str | None = None,
+                                           cap: int | None = None):
     """Invoke the planner with visible heartbeats and a configurable hard timeout."""
     prompt = PLANNER_PROMPT if prompt is None else prompt
-    timeout_seconds = max(30.0, float(os.getenv("PLANNER_TIMEOUT_SECONDS", "240")))
+    timeout_seconds = planner_timeout(cap or planner_max_tokens())
     heartbeat_seconds = max(5.0, float(os.getenv("PLANNER_HEARTBEAT_SECONDS", "30")))
     started = time.monotonic()
     task = asyncio.create_task(
@@ -401,8 +485,10 @@ async def _invoke_planner_with_diagnostics(llm, goal: str, log: RunLog, prompt: 
                       error=f"{type(exc).__name__}: {str(exc)[:300]}")
             raise
 
+        raw = result.get("raw") if isinstance(result, dict) else None
         log.write("planner_end", elapsed_seconds=round(time.monotonic() - started, 1),
-                  raw_tokens=_tokens(result.get("raw")) if isinstance(result, dict) else 0,
+                  raw_tokens=_tokens(raw), finish_reason=_finish_reason(raw),
+                  completion_tokens=int((getattr(raw, "usage_metadata", None) or {}).get("output_tokens", 0)),
                   parsed=bool(result.get("parsed")) if isinstance(result, dict) else False)
         return result
 
@@ -565,16 +651,24 @@ def build_graph(vm: ToolBackend | None, log: RunLog, plan_override: list[dict] |
         else:
             out, parsed = None, None
             planner_goal = state["goal"]
+            retry_tokens = None
             for attempt in (1, 2):
                 # Attempt 2 perturbs sampling: a deterministic runaway/invalid generation would repeat at the same temperature.
-                llm = structured(model("planner") if attempt == 1 else model("planner", temperature=0.4), Plan)
+                llm = structured(model("planner") if attempt == 1
+                                 else model("planner", temperature=0.4, max_tokens=retry_tokens), Plan)
+                cap = planner_max_tokens() if attempt == 1 else (retry_tokens or planner_max_tokens())
                 try:
-                    out = await _invoke_planner_with_diagnostics(llm, planner_goal, log, planner_prompt)
+                    out = await _invoke_planner_with_diagnostics(llm, planner_goal, log, planner_prompt, cap=cap)
                     parsed = out["parsed"]
                 except Exception as exc:
                     if attempt == 2:
                         raise
-                    log.write("planner_retry", attempt=attempt, reason=f"{type(exc).__name__}: {str(exc)[:160]}")
+                    if isinstance(exc, TimeoutError):
+                        retry_tokens = planner_retry_tokens(after_timeout=True)
+                    if type(exc).__name__ == "LengthFinishReasonError":
+                        planner_goal = state["goal"] + PLAN_BREVITY_NOTE    # runaway: ask for a shorter plan, same cap
+                    log.write("planner_retry", attempt=attempt, max_tokens=retry_tokens,
+                              reason=f"{type(exc).__name__}: {str(exc)[:160]}")
                     continue
                 if parsed is not None and parsed.subgoals:
                     gap = state_change_gap(state["goal"], [x.model_dump() for x in parsed.subgoals])
@@ -584,7 +678,10 @@ def build_graph(vm: ToolBackend | None, log: RunLog, plan_override: list[dict] |
                         continue
                     break
                 if attempt == 1:
-                    log.write("planner_retry", attempt=attempt, reason="no valid plan parsed")
+                    cut = _finish_reason(out.get("raw")) == "length" if isinstance(out, dict) else False
+                    retry_tokens = planner_retry_tokens() if cut else None
+                    log.write("planner_retry", attempt=attempt, max_tokens=retry_tokens,
+                              reason="plan cut off by the token cap" if cut else "no valid plan parsed")
             # Validate the planner's output before granting any worker access.
             if parsed is None or not parsed.subgoals:
                 raise ValueError(f"planner returned no valid plan: {out.get('parsing_error')}")
@@ -813,6 +910,10 @@ def build_graph(vm: ToolBackend | None, log: RunLog, plan_override: list[dict] |
                     msg += "\n" + describe_ops(a)
         if cap == "sheet":
             # Sheet-state contract + a ready-made workbook overview (fewer steps for a small model).
+            for event in await add_group_aggregate_check(vm, sg, state["goal"]):
+                log.write("sheet_group_aggregate_required", **event)
+            for event in add_data_row_requirements(sg, state["goal"]):
+                log.write("sheet_data_rows_required", **event)
             for event in await snapshot_sheet_contract(vm, sg):
                 log.write("sheet_contract_snapshot", **event)
             spec = sg.get("check_spec") or {}
@@ -830,7 +931,7 @@ def build_graph(vm: ToolBackend | None, log: RunLog, plan_override: list[dict] |
         msg += memory.lessons_block(state.get("lessons", []), sg["id"])
         if repair:
             msg += (f"\n\nQUICK FIX REQUEST (same run; do not expand scope): {repair}\n"
-                    "Make the smallest necessary correction, then stop. The checker will verify again.")
+                    "Fix it so the subgoal itself is genuinely done: real values from the tools, nothing added only to satisfy the checker. Then stop. The checker will verify again.")
 
         log.write("worker_start", subgoal=sg["id"], worker=cap,
                   remaining_steps=remaining_steps, quick_fix=bool(repair))
@@ -845,6 +946,7 @@ def build_graph(vm: ToolBackend | None, log: RunLog, plan_override: list[dict] |
             if delete_hidden:
                 log.write("delete_tool_withheld", subgoal=sg["id"],
                           reason="deletion was not requested by the goal or the subgoal")
+            worker_tools = [_compact_listing(t) if t.name == "list_dir" else t for t in worker_tools]
             if cap == "files":
                 worker_tools = [_untrusted_reader(t) if t.name in {"read_text", "read_pdf_text"} else t
                                 for t in worker_tools]
@@ -927,6 +1029,7 @@ def build_graph(vm: ToolBackend | None, log: RunLog, plan_override: list[dict] |
                 worker_tools = [StructuredTool.from_function(coroutine=delete_path, name="delete_path",
                                                              description=delete_path.__doc__)
                                 if t.name == "delete_path" else t for t in worker_tools]
+            worker_tools = [_strict_args(t) for t in worker_tools]
             agent = create_react_agent(_trial_model(model_role(cap), state), worker_tools,
                                        prompt=worker_system_prompt)
             try:
@@ -955,6 +1058,7 @@ def build_graph(vm: ToolBackend | None, log: RunLog, plan_override: list[dict] |
         for m in msgs:
             if isinstance(m, AIMessage):
                 tokens += _tokens(m)
+        tokens = max(tokens, trace.total_tokens)
         # Optional local-test hook: inject a one-shot persisted-write fault
         # after the worker finishes but before deterministic verification.
         # It is inert unless a diagnostic task explicitly arms the hook.
@@ -974,7 +1078,8 @@ def build_graph(vm: ToolBackend | None, log: RunLog, plan_override: list[dict] |
             summary = "Worker returned no final message"
         if trace.callback_errors:
             log.write("worker_trace_warning", subgoal=sg["id"], errors=trace.callback_errors[:5])
-        log.write("worker_end", subgoal=sg["id"], summary=summary, tokens=tokens)
+        log.write("worker_end", subgoal=sg["id"], summary=summary, tokens=tokens,
+                  prompt_tokens=trace.prompt_tokens, llm_calls=trace.llm_calls)
         consumed_steps = remaining_steps if error and error.startswith("step limit") else (max(1, len(steps)) if error else len(steps))
         step_counts = {**state.get("step_counts", {}), key: used_steps + consumed_steps}
         return {"history": steps, "findings": [f"[{sg['id']}] {summary}"],
@@ -1091,6 +1196,7 @@ def build_graph(vm: ToolBackend | None, log: RunLog, plan_override: list[dict] |
         recent_steps = [step for step in state.get("history", [])
                         if step.get("subgoal_id") == sg["id"]][-8:]
         critic_input = {
+            "user_goal": state["goal"],
             "subgoal": sg["instruction"],
             "expected_output": sg["expected_output"],
             "deterministic_checker_evidence": evidence,
@@ -1117,7 +1223,7 @@ def build_graph(vm: ToolBackend | None, log: RunLog, plan_override: list[dict] |
             advice = ""
 
         if not advice:
-            advice = f"Make the smallest change needed to fix this verified issue: {evidence}"
+            advice = f"Fix this verified issue so the subgoal is fully done with real data from the tools: {evidence}"
         instruction = f"{advice}\nVerifier evidence (source of truth): {evidence}"
         counts = {**state.get("quick_fix_attempts", {}), key: attempts + 1}
         evidence_map = {**state.get("quick_fix_evidence", {}), key: evidence}

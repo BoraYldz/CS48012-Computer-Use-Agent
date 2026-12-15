@@ -47,6 +47,84 @@ def source_workbooks(subgoal: dict[str, Any]) -> set[str]:
             if isinstance(a.get("source_path"), str)
             and a["source_path"].casefold().endswith((".xlsx", ".xlsm", ".xltx", ".xltm"))}
 
+_HEADER_ONLY_OK = re.compile(r"\b(empty|blank|headers?[- ]only|only (?:a |the )?headers?|no (?:data )?rows)\b",
+                             re.IGNORECASE)
+
+def add_data_row_requirements(subgoal: dict[str, Any], goal: str = "") -> list[dict[str, Any]]:
+    """A sheet the subgoal names must end up with data rows (a header alone is not the deliverable),
+    unless the request asks for an empty sheet or a cell-level check already pins the content."""
+    spec = subgoal.get("check_spec")
+    if not isinstance(spec, dict) or not isinstance(spec.get("checks"), list):
+        return []
+    if _HEADER_ONLY_OK.search(f"{goal}\n{subgoal.get('instruction', '')}\n{subgoal.get('expected_output', '')}"):
+        return []
+    skip = {(a.get("path"), a.get("sheet")) for a in _assertions(subgoal)
+            if a.get("kind") in {"xlsx_has_data_rows", "xlsx_cell_equals", "xlsx_formula_present"}
+            or (a.get("kind") == "xlsx_data_row_count" and str(a.get("count")).strip() == "0")}
+    events = []
+    for path, touched in named_workbooks(subgoal).items():
+        for sheet in sorted(s for s in touched if s):
+            if (path, sheet) in skip:
+                continue
+            spec["checks"].append({"kind": "xlsx_has_data_rows", "path": path, "sheet": sheet})
+            events.append({"subgoal_id": subgoal.get("id"), "path": path, "data_rows_required": sheet})
+    return events
+
+_OP_WORDS = (("average", "avg"), ("mean", "avg"), ("minimum", "min"), ("maximum", "max"),
+             ("total", "sum"), ("sum", "sum"), ("count", "count"), ("number of", "count"))
+_PER = re.compile(r"\b(per|by|each|for every|grouped)\b", re.IGNORECASE)
+
+
+def _num(v: Any) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+async def add_group_aggregate_check(vm, subgoal: dict[str, Any], goal: str = "") -> list[dict[str, Any]]:
+    """Request asks for one aggregate per group into a NEW sheet: add a check that recomputes it from the
+    source sheet's real data. Only when the match is unambiguous; otherwise add nothing (never guess)."""
+    spec = subgoal.get("check_spec")
+    if not isinstance(spec, dict) or not isinstance(spec.get("checks"), list):
+        return []
+    if any(a.get("kind") in {"xlsx_group_aggregate_matches", "xlsx_aggregate_matches"} for a in _assertions(subgoal)):
+        return []
+    text = f"{goal}\n{subgoal.get('instruction', '')}"
+    ops = {op for word, op in _OP_WORDS if re.search(rf"\b{word}\b", text, re.IGNORECASE)}
+    if len(ops) != 1 or not _PER.search(text):
+        return []
+    events = []
+    for path, touched in named_workbooks(subgoal).items():
+        try:
+            info = await vm.call("path_info", path=path)
+            if not (isinstance(info, dict) and info.get("exists") and not info.get("is_dir")):
+                continue
+            existing = (await vm.call("xlsx_read", path=path, max_rows=1))["sheets"]
+            targets = [s for s in touched if s and s not in existing]
+            if len(targets) != 1:
+                continue
+            found = []
+            for name in existing:
+                rows = (await vm.call("xlsx_read", path=path, sheet=name, max_rows=3)).get("rows", [])
+                if len(rows) < 2:
+                    continue
+                named = [(i, h.strip()) for i, h in enumerate(rows[0]) if isinstance(h, str) and h.strip()
+                         and re.search(rf"(?<!\w){re.escape(h.strip())}(?!\w)", text, re.IGNORECASE)]
+                nums = [h for i, h in named if i < len(rows[1]) and _num(rows[1][i])]
+                cats = [h for i, h in named if i < len(rows[1]) and isinstance(rows[1][i], str)]
+                if len(nums) == 1 and len(cats) == 1:
+                    found.append((name, cats[0], nums[0]))
+            if len(found) != 1:
+                continue
+            src, group, column = found[0]
+            if not re.search(rf"{re.escape(group)}[\s,;|:]+{re.escape(column)}", text, re.IGNORECASE):
+                continue                      # target header not stated as "group, column": do not guess
+            spec["checks"].append({"kind": "xlsx_group_aggregate_matches", "path": path, "sheet": targets[0],
+                                   "source_path": path, "source_sheet": src, "column": column,
+                                   "group_by": group, "op": next(iter(ops))})
+            events.append({"subgoal_id": subgoal.get("id"), "path": path, "group_aggregate": [targets[0], src, group, column]})
+        except Exception as exc:
+            events.append({"subgoal_id": subgoal.get("id"), "path": path, "error": f"{type(exc).__name__}: {str(exc)[:160]}"})
+    return events
+
 
 async def _sheet_digests(vm, path: str, names: list[str]) -> dict[str, str]:
     out = {}
