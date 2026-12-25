@@ -47,7 +47,7 @@ from .runtime import (AGENT_MODE, AGENT_SCOPE, MAX_QUICK_FIXES, MAX_TOKENS,
                       WORKER_TOOLS, ToolBackend, RunLog, bound_move_enabled, lessons_enabled,
                       max_attempts, max_steps, model, model_role, plan_fastpath_enabled, role_setting,
                       structured, planner_retry_tokens, planner_timeout, planner_max_tokens)
-from .sheet_contracts import (add_data_row_requirements, add_group_aggregate_check,
+from .sheet_contracts import (add_data_row_requirements, add_group_aggregate_check, add_summary_aggregate_checks,
                               snapshot_sheet_contract, workbook_overview)
 from .state import AgentState, ResetList
 from .tool_output import serialize_tool_result
@@ -920,6 +920,8 @@ def build_graph(vm: ToolBackend | None, log: RunLog, plan_override: list[dict] |
             # Sheet-state contract + a ready-made workbook overview (fewer steps for a small model).
             for event in await add_group_aggregate_check(vm, sg, state["goal"]):
                 log.write("sheet_group_aggregate_required", **event)
+            for event in await add_summary_aggregate_checks(vm, sg, state["goal"]):   # add
+                log.write("sheet_summary_aggregates_required", **event)
             for event in add_data_row_requirements(sg, state["goal"]):
                 log.write("sheet_data_rows_required", **event)
             for event in await snapshot_sheet_contract(vm, sg):

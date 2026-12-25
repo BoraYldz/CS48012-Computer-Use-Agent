@@ -13,6 +13,7 @@ from agent.plan_gates import ground_free_text_checks
 from unittest.mock import AsyncMock
 from agent.runtime import VM
 from agent.plan_validation import normalize_sheet_checks, scope_sort_checks
+from agent.sheet_contracts import add_summary_aggregate_checks
 
 
 def _plan(*checks):
@@ -103,3 +104,19 @@ class GroundingTest(unittest.TestCase):
         self.assertEqual([c["kind"] for c in plan[0]["check_spec"]["checks"]], ["path_exists"])
         self.assertEqual([c["kind"] for c in plan[1]["check_spec"]["checks"]],
                          ["files_moved_by_extension", "directory_empty"])
+
+class _SheetVM:
+    async def call(self, name, **args):
+        if name == "path_info":
+            return {"exists": True, "is_dir": False}
+        if name == "xlsx_aggregate":
+            return {"value": {"sum": 30, "avg": 15}[args["op"]]}
+        return {"sheets": ["Orders"], "rows": [["Id", "Price"], [1, 10]]}
+
+
+class SummaryAggregateTest(unittest.IsolatedAsyncioTestCase):
+    async def test_values_come_from_source(self):
+        sg = {"id": 0, "instruction": "", "check_spec": {"checks": [
+            {"kind": "xlsx_sheet_exists", "path": "a.xlsx", "sheet": "Report"}]}}
+        await add_summary_aggregate_checks(_SheetVM(), sg, "Put the total and average of Price into sheet Report.")
+        self.assertCountEqual(sg["check_spec"]["checks"][-1]["values"], [30, 15])

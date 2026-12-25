@@ -1203,7 +1203,11 @@ def consolidate_sheet_subgoals(subgoals: list[dict[str, Any]]) -> list[dict[str,
     for sg in kept:
         prev = merged[-1] if merged else None
         wb = _workbooks_of(sg)
-        if prev and sg.get("capability") == "sheet" and prev.get("capability") == "sheet" and wb and wb == _workbooks_of(prev):
+        continuation = bool(prev) and not wb and not _assertions_of(sg) and any(
+            a.get("sheet") and re.search(rf"(?<!\w){re.escape(a['sheet'])}(?!\w)", str(sg.get("instruction", "")))
+            for a in _assertions_of(prev))
+        if (prev and sg.get("capability") == "sheet" and prev.get("capability") == "sheet"
+                and (continuation or (wb and wb == _workbooks_of(prev)))):
             prev["instruction"] = f"{str(prev.get('instruction', '')).rstrip()} Then: {sg.get('instruction', '')}"
             prev["expected_output"] = f"{prev.get('expected_output', '')} {sg.get('expected_output', '')}".strip()
             checks = prev["check_spec"].setdefault("checks", [])

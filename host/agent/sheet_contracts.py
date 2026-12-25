@@ -71,7 +71,7 @@ def add_data_row_requirements(subgoal: dict[str, Any], goal: str = "") -> list[d
     return events
 
 _OP_WORDS = (("average", "avg"), ("mean", "avg"), ("minimum", "min"), ("maximum", "max"),
-             ("total", "sum"), ("sum", "sum"), ("count", "count"), ("number of", "count"))
+             ("total", "sum"), ("sum", "sum"), ("count", "count"), ("number of", "count"),  ("avg", "avg"), ("min", "min"), ("max", "max"),)
 _PER = re.compile(r"\b(per|by|each|for every|grouped)\b", re.IGNORECASE)
 
 
@@ -123,6 +123,55 @@ async def add_group_aggregate_check(vm, subgoal: dict[str, Any], goal: str = "")
             events.append({"subgoal_id": subgoal.get("id"), "path": path, "group_aggregate": [targets[0], src, group, column]})
         except Exception as exc:
             events.append({"subgoal_id": subgoal.get("id"), "path": path, "error": f"{type(exc).__name__}: {str(exc)[:160]}"})
+    return events
+
+_NUMBER_WORDS = {"two": 2, "three": 3, "four": 4, "five": 5}
+_AGG_KINDS = {"xlsx_group_aggregate_matches", "xlsx_aggregate_matches"}
+
+async def add_summary_aggregate_checks(vm, subgoal: dict[str, Any], goal: str = "") -> list[dict[str, Any]]:
+    """Request asks for several aggregates of one column in a NEW sheet: require the values recomputed
+    from the source. Only when column and target are unambiguous; otherwise add nothing."""
+    spec = subgoal.get("check_spec")
+    if not isinstance(spec, dict) or not isinstance(spec.get("checks"), list):
+        return []
+    if any(a.get("kind") in _AGG_KINDS for a in _assertions(subgoal)):
+        return []
+    text = f"{goal}\n{subgoal.get('instruction', '')}"
+    ops = list(dict.fromkeys(op for word, op in _OP_WORDS if re.search(rf"\b{word}\b", text, re.IGNORECASE)))
+    if len(ops) < 2 or _PER.search(text) or re.search(r"\bround", text, re.IGNORECASE):
+        return []
+    events = []
+    for path, touched in named_workbooks(subgoal).items():
+        try:
+            info = await vm.call("path_info", path=path)
+            if not (isinstance(info, dict) and info.get("exists") and not info.get("is_dir")):
+                continue
+            existing = (await vm.call("xlsx_read", path=path, max_rows=1))["sheets"]
+            targets = [s for s in touched if s and s not in existing]
+            if len(targets) != 1:
+                continue
+            found = []
+            for name in existing:
+                rows = (await vm.call("xlsx_read", path=path, sheet=name, max_rows=3)).get("rows", [])
+                if len(rows) < 2:
+                    continue
+                found += [(name, h.strip()) for i, h in enumerate(rows[0])
+                          if isinstance(h, str) and h.strip() and i < len(rows[1]) and _num(rows[1][i])
+                          and re.search(rf"(?<!\w){re.escape(h.strip())}(?!\w)", text, re.IGNORECASE)]
+            if len(found) != 1:
+                continue
+            src, column = found[0]
+            values = [(await vm.call("xlsx_aggregate", path=path, sheet=src, column=column, op=op))["value"]
+                      for op in ops]
+            new = [{"kind": "xlsx_values_present", "path": path, "sheet": targets[0], "values": values}]
+            m = re.search(r"\b(\d+|two|three|four|five)\s+(?:data\s+)?rows\b", text, re.IGNORECASE)
+            if m and _NUMBER_WORDS.get(m.group(1).lower(), m.group(1)) in (len(ops), str(len(ops))):
+                new.append({"kind": "xlsx_data_row_count", "path": path, "sheet": targets[0], "count": len(ops)})
+            spec["checks"].extend(c for c in new if c not in spec["checks"])
+            events.append({"subgoal_id": subgoal.get("id"), "path": path, "summary_aggregates": [src, column, ops]})
+        except Exception as exc:
+            events.append({"subgoal_id": subgoal.get("id"), "path": path,
+                           "error": f"{type(exc).__name__}: {str(exc)[:160]}"})
     return events
 
 
