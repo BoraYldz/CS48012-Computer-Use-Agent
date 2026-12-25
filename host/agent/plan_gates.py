@@ -27,6 +27,8 @@ _WRITE_INTENT = re.compile(
     r"edit|insert|generate|compute|calculate|convert|import|export|set|delete|remove|collect|gather|place)\b",
     re.IGNORECASE)
 _FILE_PATH = re.compile(r"[^\s\"'`,;()<>]+/[^\s\"'`,;()<>/]+\.[A-Za-z0-9]{1,6}")
+_COMPOSE = re.compile(r"\b(summar\w*|describ\w*|explain\w*)\b", re.IGNORECASE)
+
 
 PLAN_GAP_NOTE = ("\n\n[Planner note] The previous plan only read or inspected files, but the request asks "
                  "for a change. The plan MUST include the subgoal that performs the requested change "
@@ -84,10 +86,13 @@ def ground_free_text_checks(goal: str, subgoals: list[dict[str, Any]]) -> list[d
             if not isinstance(c, dict) or c.get("kind") not in ("text_contains", "text_equals"):
                 continue
             text = _squash(str(c.get("text") or ""))
-            if text and text in haystack:
+            quoted = any(f"{q}{text}{q}" in haystack for q in ('"', "'", "`"))
+            if text and text in haystack and (quoted or not _COMPOSE.search(haystack)):
                 continue
             path = c.get("path")
             raw[i] = {"kind": "path_exists", "path": path, "is_dir": False}
+            if text and not re.search(r"\b(empty|blank)\b", haystack):   
+                raw[i]["nonempty"] = True
             changes.append({"subgoal_id": str(sg.get("id", "?")), "path": path,
                             "action": "ungrounded_text_check_downgraded_to_path_exists",
                             "dropped_text": str(c.get("text"))[:80]})
@@ -153,4 +158,38 @@ async def precheck_named_sources(vm, goal: str, subgoals: list[dict[str, Any]]) 
                 changes.append({"subgoal_id": str(sg.get("id", "?")), "missing": missing,
                                 "action": "named_source_missing_subgoal_made_failing"})
                 break
+    return changes
+
+# ---------------------------------------------------------------- gate E
+_VALUE_FIELD = {"text_equals": "text", "xlsx_cell_equals": "value", "xlsx_data_row_count": "count"}
+_EXCLUSIVE = (("directory_empty", "directory_contains_files"), ("path_absent", "directory_empty"))
+
+
+def _contradiction(checks: list[dict[str, Any]]) -> str | None:
+    kinds: dict[str, set] = {}
+    values: dict[tuple, Any] = {}
+    for c in checks:
+        kind, path = c.get("kind"), _norm(str(c.get("path") or ""))
+        kinds.setdefault(path, set()).add(kind)
+        field = _VALUE_FIELD.get(kind)
+        if field:
+            key = (kind, path, c.get("sheet"), c.get("cell"))
+            if key in values and values[key] != c.get(field):
+                return f"conflicting {kind} expectations for {path}"
+            values[key] = c.get(field)
+    for path, found in kinds.items():
+        for a, b in _EXCLUSIVE:
+            if a in found and b in found:
+                return f"{a} and {b} cannot both hold for {path}"
+    return None
+
+
+def neutralize_contradictory_checks(subgoals: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """A check_spec that cannot be satisfied becomes UNKNOWN, so Quick Fix never chases it."""
+    changes: list[dict[str, Any]] = []
+    for sg in subgoals:
+        reason = _contradiction(_checks(sg))
+        if reason:
+            sg["check_spec"] = {"checks": [], "rationale": reason}
+            changes.append({"subgoal_id": str(sg.get("id", "?")), "reason": reason})
     return changes

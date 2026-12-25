@@ -122,18 +122,18 @@ class WorkbookToolTests(unittest.TestCase):
     def test_replace_existing_data_needs_approval_and_fails_closed(self):
         st.write(self.vm._p("w.xlsx"), [["a"], [1], [2]], "S")          # pre-existing user data
         with self.assertRaisesRegex(PermissionError, "DENIED"):
-            self.vm.xlsx_write("w.xlsx", [["z"]], sheet="S")
+            self.vm.xlsx_write("w.xlsx", [["z"]], sheet="S", replace_sheet=True)
         self.assertEqual(self.vm.xlsx_read("w.xlsx")["rows"], [["a"], [1], [2]])
         seen = []
         self.vm.approver = lambda req: seen.append(req) or True
-        self.vm.xlsx_write("w.xlsx", [["z"]], sheet="S")
+        self.vm.xlsx_write("w.xlsx", [["z"]], sheet="S", replace_sheet=True)
         self.assertEqual(self.vm.xlsx_read("w.xlsx")["rows"], [["z"]])
         self.assertIn("REPLACE sheet 'S'", seen[0]["summary"])
         self.assertIn("3 existing row", seen[0]["summary"])   # header + 2 data rows
 
     def test_sheet_the_agent_created_itself_can_be_rebuilt_without_approval(self):   # s06: denied own sheet
         self.sheet([["a"], [1], [2]], name="Mine")
-        self.vm.xlsx_write("w.xlsx", [["a"], [9]], sheet="Mine")
+        self.vm.xlsx_write("w.xlsx", [["a"], [9]], sheet="Mine", replace_sheet=True)   # agent can rebuild its own sheet without approval
         self.assertEqual(self.vm.approval_log, [])
         self.assertEqual(self.vm.xlsx_read("w.xlsx", sheet="Mine")["rows"], [["a"], [9]])
 
@@ -142,7 +142,7 @@ class WorkbookToolTests(unittest.TestCase):
         import base64
         self.vm.harness_put_file("w.xlsx", base64.b64encode((self.vm._p("w.xlsx")).read_bytes()).decode())
         with self.assertRaisesRegex(PermissionError, "DENIED"):
-            self.vm.xlsx_write("w.xlsx", [["z"]], sheet="S")
+            self.vm.xlsx_write("w.xlsx", [["z"]], sheet="S", replace_sheet=True)
 
     def test_group_summary_computes_writes_and_sorts(self):
         self.sheet([["Region", "Revenue"], ["North", 120.5], ["South", 80], ["East", 200.25], ["North", 99.5],
@@ -167,7 +167,7 @@ class WorkbookToolTests(unittest.TestCase):
         self.sheet([["a"]], name="First")
         self.sheet([["b"]], name="Second")
         self.vm.approver = lambda req: True
-        self.vm.xlsx_write("w.xlsx", [["new"]], sheet="First")
+        self.vm.xlsx_write("w.xlsx", [["new"]], sheet="First", replace_sheet=True)
         self.assertEqual([s["name"] for s in self.vm.xlsx_info("w.xlsx")["sheets"]], ["First", "Second"])
 
     def test_invalid_sheet_name_and_bad_rows_are_rejected(self):

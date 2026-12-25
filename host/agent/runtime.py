@@ -287,13 +287,15 @@ class VM:
             return None, None
         sheet_arg, default = _SHEET_REPLACE_TOOLS[name]
         path, sheet = args.get("path"), args.get(sheet_arg, default)
-        if not path or sheet is None or not args.get("replace_sheet", True):
+        if not path or sheet is None:
             return None, None
         if (path, sheet) in self._owned_sheets:
             return None, None
         rows = await self._sheet_rows(path, sheet)
         if rows == 0:
             return None, (path, sheet)
+        if not args.get("replace_sheet", name != "xlsx_write"):   # xlsx_write defaults to non-destructive
+            return None, None
         what = f"its {rows} existing row(s)" if rows > 0 else "its existing contents"
         return f"REPLACE sheet '{sheet}' in {path}: {what} will be destroyed", None
 

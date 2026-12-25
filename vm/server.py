@@ -249,7 +249,7 @@ def xlsx_aggregate(path: str, sheet: str | None = None, column: str | None = Non
 
 
 @mcp.tool()
-def xlsx_write(path: str, rows: list[list], sheet: str = "Sheet1", replace_sheet: bool = True) -> str:
+def xlsx_write(path: str, rows: list[list], sheet: str = "Sheet1", replace_sheet: bool = False) -> str:
     """Create a workbook or a sheet from rows (list of lists; strings starting with '=' become formulas).
     replace_sheet=true DESTROYS an existing sheet of that name; to add to existing data use
     xlsx_append_rows or xlsx_set_cells. Other sheets are kept."""

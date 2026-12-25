@@ -94,7 +94,7 @@ class CheckerTests(unittest.TestCase):
         self.assertIn("N: sheet has [481]", r["evidence"])
         self.assertIn("15", r["evidence"])
         self.vm.approver = lambda req: True               # replacing an existing sheet is gated
-        self.vm.xlsx_write("sales.xlsx", [["Region", "Revenue"], ["N", 15]], sheet="Totals")
+        self.vm.xlsx_write("sales.xlsx", [["Region", "Revenue"], ["N", 15]], sheet="Totals", replace_sheet=True)
         self.assertIn("missing groups ['S']", self.chk(spec)["evidence"])
         self.assertEqual(self.chk({**spec, "group_by": "Nope"})["status"], "unknown")
 
@@ -248,7 +248,7 @@ class SheetGraphTests(unittest.TestCase):
         self.vm.approver = lambda req: False
         plan = sheet_plan({"kind": "xlsx_values_present", "path": "prices.xlsx", "sheet": "Prices", "values": ["Matcha"]},
                           instruction="Replace sheet Prices in prices.xlsx with Matcha")
-        attempt = [call("xlsx_write", path="prices.xlsx", rows=[["Item", "Price"], ["Matcha", 9]], sheet="Prices"),
+        attempt = [call("xlsx_write", path="prices.xlsx", rows=[["Item", "Price"], ["Matcha", 9]], sheet="Prices", replace_sheet=True),
                    AIMessage(content="Replaced.")]
         final = self._run([attempt, attempt, attempt], plan, goal="Replace sheet Prices")
         self.assertEqual(final["status"], "failed")

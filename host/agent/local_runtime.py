@@ -413,7 +413,7 @@ class LocalVM:
         path: str,
         rows: list[list],
         sheet: str = "Sheet1",
-        replace_sheet: bool = True,
+        replace_sheet: bool = False,
     ) -> str:
         """Create a workbook or a sheet from rows (list of lists; strings starting with '=' become formulas).
         If the sheet already has data, replace_sheet=true DESTROYS it and needs human approval;

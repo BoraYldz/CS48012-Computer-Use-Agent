@@ -716,6 +716,44 @@ def deduplicate_file_move_assertions(subgoals: list[dict[str, Any]]) -> list[dic
         spec["checks"] = kept
     return changes
 
+def scope_sort_checks(subgoals: list[dict[str, Any]], sort_changes: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """In an extension sort, each move check lives only on the subgoal that performs that move."""
+    if not sort_changes:
+        return []
+    owners = {c["subgoal_id"]: c for c in sort_changes}
+    source = _norm_path(sort_changes[0]["source_dir"])
+    root = PurePosixPath(sort_changes[0]["destination_dir"]).parent.as_posix()
+    norm_root = _norm_path(root)
+    changes: list[dict[str, Any]] = []
+    needs_empty, last_owner = False, None
+    for sg in subgoals:
+        spec = sg.get("check_spec")
+        if not isinstance(spec, dict) or not isinstance(spec.get("checks"), list):
+            continue
+        kept = []
+        for a in spec["checks"]:
+            kind, path = a.get("kind"), _norm_path(str(a.get("path") or ""))
+            if kind == "directory_empty" and path == source:
+                needs_empty = True
+            elif not (kind == "files_moved_by_extension" or (kind == "directory_contains_files"
+                      and (path in (source, norm_root) or path.startswith(norm_root + "/")))):
+                kept.append(a)
+        own = owners.get(str(sg.get("id", "?")))
+        if own:
+            last_owner = sg
+            kept.append({"kind": "files_moved_by_extension", "source_dir": own["source_dir"],
+                         "destination_dir": own["destination_dir"], "extension": own["extension"],
+                         "expected_files": None})
+        if not kept:
+            kept = [{"kind": "path_exists", "path": root, "is_dir": True}]
+        if kept != spec["checks"]:
+            changes.append({"subgoal_id": str(sg.get("id", "?")), "action": "rescoped_sort_checks"})
+            spec["checks"] = kept
+    if needs_empty and last_owner:
+        last_owner["check_spec"]["checks"].append(
+            {"kind": "directory_empty", "path": sort_changes[0]["source_dir"]})
+    return changes
+
 
 def build_bound_move_request(
     assertion: dict[str, Any], filenames: list[str]
@@ -1026,6 +1064,15 @@ def _sanitize_sheet_assertion(a: dict[str, Any]) -> str | None:
         return "empty rows list"
     return None
 
+_NEW_COLUMN_HEADER = re.compile(
+    r"\bcolumn\b[^.\n]*?\bheader(?:ed)?\s+['\"]([^'\",]+)['\"]", re.IGNORECASE)
+
+def _in_request(value: Any, goal: str) -> bool:
+    if isinstance(value, float) and value.is_integer():
+        value = int(value)
+    s = str(value).strip()
+    return bool(s) and bool(re.search(rf"(?<![\w.]){re.escape(s)}(?!\w|\.\d)", goal, re.IGNORECASE))
+
 
 def normalize_sheet_checks(goal: str, subgoals: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Remove spreadsheet assertions the request does not justify, and unify number typing.
@@ -1055,9 +1102,13 @@ def normalize_sheet_checks(goal: str, subgoals: list[dict[str, Any]]) -> list[di
                 why = "expected row values are not stated consecutively in the request"
             elif kind == "xlsx_formula_present" and not re.search(r"formula|=\s*[A-Za-z(]", scope, re.IGNORECASE):
                 why = "request does not ask for a formula"
+            elif (kind == "xlsx_sheet_exists" and not _in_request(a.get("sheet"), text)
+                    and any(_in_request(o.get("sheet"), text) for o in _assertions_of(sg) if o is not a)):
+                why = "sheet name is not in the request"
             elif kind == "xlsx_cell_equals":
                 cell = str(a.get("cell") or "")
-                if not cell or not re.search(rf"(?<![A-Za-z0-9]){re.escape(cell)}(?![A-Za-z0-9])", scope, re.IGNORECASE):
+                if (not re.fullmatch(r"\$?[A-Za-z]{1,3}\$?[1-9]\d*", cell)
+                        or not re.search(rf"(?<![A-Za-z0-9]){re.escape(cell)}(?![A-Za-z0-9])", scope, re.IGNORECASE)):
                     why = f"cell {cell!r} is not named in the request (planner cannot know the layout)"
             elif kind in {"xlsx_aggregate_matches", "xlsx_group_aggregate_matches"}:
                 same = (a.get("source_path") == a.get("path")
@@ -1077,6 +1128,13 @@ def normalize_sheet_checks(goal: str, subgoals: list[dict[str, Any]]) -> list[di
                 if spelled not in re.sub(r"[\s$]", "", scope).upper():
                     a.pop("contains")          # the request shows only an example; any correct formula is fine
                     changes.append({"subgoal_id": sg.get("id"), "kind": kind, "dropped_field": "contains"})
+            if kind == "xlsx_values_present" and isinstance(a.get("values"), list):
+                grounded = [v for v in a["values"] if _in_request(v, text)]
+                if len(grounded) != len(a["values"]):
+                    changes.append({"subgoal_id": sg.get("id"), "kind": kind, "dropped_field": "ungrounded values"})
+                if not grounded:
+                    continue
+                a["values"] = grounded
             if kind == "xlsx_data_row_count":
                 c = a.get("count")
                 if isinstance(c, str) and c.strip().isdigit():
@@ -1104,8 +1162,16 @@ def normalize_sheet_checks(goal: str, subgoals: list[dict[str, Any]]) -> list[di
         for (path, sheet), vals in downgraded.items():
             vals = [(float(v.strip()) if "." in v else int(v.strip())) if isinstance(v, str) and _NUMERIC_TEXT.match(v.strip()) else v
                     for v in vals]
+            vals = [v for v in vals if _in_request(v, text)]
+            if not vals:
+                continue
             keep.append({"kind": "xlsx_values_present", "path": path, **({"sheet": sheet} if sheet else {}), "values": vals})
             changes.append({"subgoal_id": sg.get("id"), "downgraded_to": "xlsx_values_present", "values": vals})
+        header = _NEW_COLUMN_HEADER.search(text)
+        if header and keep and all(c.get("kind") == "xlsx_sheet_exists" for c in keep):
+            keep.append({"kind": "xlsx_values_present", "path": keep[0]["path"],
+                         "sheet": keep[0].get("sheet"), "values": [header.group(1)]})
+            changes.append({"subgoal_id": sg.get("id"), "added": "requested_column_header"})
         if isinstance(spec, dict) and isinstance(spec.get("checks"), list):
             spec["checks"] = keep
     return changes

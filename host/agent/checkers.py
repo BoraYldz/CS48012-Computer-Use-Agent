@@ -27,6 +27,7 @@ class CheckAssertion(BaseModel):
     kind: str = Field(description="Supported: path_exists, path_absent, file_content_matches, directory_empty, directory_contains_files, files_moved_by_extension, file_ops, no_files_by_extension, text_contains, text_equals, xlsx_sheet_exists, xlsx_values_present, xlsx_rows_present, xlsx_cell_equals, xlsx_formula_present, xlsx_data_row_count, xlsx_aggregate_matches, xlsx_group_aggregate_matches, xlsx_sheets_preserved, xlsx_csv_matches")
     path: str | None = None
     is_dir: bool | None = None
+    nonempty: bool | None = None             # orchestrator-filled: the file must have content
     text: str | None = None
     sheet: str | None = None
     values: list[CellValue] | None = None
@@ -708,6 +709,9 @@ async def _check_assertion(vm, assertion: dict[str, Any], allowed_checks: set[st
                 expected = "directory" if expected_is_dir else "file"
                 actual = "directory" if info.get("is_dir") else "file"
                 return _fail(f"path_exists {path!r}: expected {expected}, found {actual}")
+            if assertion.get("nonempty") and not info.get("is_dir"):   
+                if not await vm.call("read_text", path=path, max_chars=1):
+                    return _fail(f"path_exists {path!r}: file is empty but content was expected")
             return _pass(f"path_exists {path!r}: exists")
 
         if kind == "path_absent":

@@ -21,7 +21,7 @@ from typing import Any, cast
 from . import gui, memory
 from .checkers import CheckAssertion, check_spec
 from .contracts import deletion_contracts, delete_allowed, describe, snapshot_deletion_contracts
-from .plan_gates import (PLAN_GAP_NOTE, drop_unrequested_deletion_checks, ground_free_text_checks,
+from .plan_gates import (PLAN_GAP_NOTE, drop_unrequested_deletion_checks, ground_free_text_checks, neutralize_contradictory_checks,
                          neutralize_plan, precheck_named_sources, state_change_gap)
 from .file_ops import contract_pairs, describe_ops, snapshot_file_ops, violation
 from .planning import apply_plan_path_rules
@@ -38,6 +38,7 @@ from .plan_validation import (
     normalize_file_sort_assertions,
     build_deterministic_file_sort_plan,
     normalize_glob_move_checks,
+    scope_sort_checks,
     strengthen_directory_inventory_checks,
     normalize_plan_check_specs,
     snapshot_move_assertions,
@@ -53,6 +54,7 @@ from .tool_output import serialize_tool_result
 from .worker_guard import (LoopDetected, LoopGuard, drop_discovery_subgoals, drop_in_place_move_checks,
                            drop_unrequested_empty_checks, policy_blocked,
                            prune_files_assertions, resolve_file_op_intent, select_worker_tools, wrap_untrusted)
+from agent.planner_schema import PlannerAssertion
 
 if AGENT_SCOPE == "workspace":
     PLANNER_ROOT_GUIDANCE = """The allowed root is a user-selected local workspace directory, not the user's home folder.
@@ -105,7 +107,7 @@ A workbook file (.xlsx, .xlsm, .xltx or .xltm) is binary, not a text file: NEVER
 Keep subgoals concrete and checkable. Do not invent files that were not mentioned.
 NEVER create read-only, listing-only or discovery-only files or sheet subgoals: a worker looks before it acts. A request like "read X and write Y" where one worker can do both is ONE subgoal. Copying keeps the original: when files are copied, also verify the originals with path_exists.
 Each later subgoal receives the final reports of the earlier subgoals that passed, as data. Information that only a website or app shows is read by a gui subgoal that reports it: its instruction must name exactly which values to report and in which form (for example "report the title and view count of each of the first 5 results as a list"), and the later subgoal's instruction must say to use the values reported by the earlier subgoal.
-Only emit the fields an assertion kind needs; leave every other field null.
+Each assertion uses only the fields shown for its kind.
 If the user requires a source folder to be empty, never create the destination/organized folder inside that source folder; place the destination beside it or elsewhere so the source can become completely empty.
 For multiple-file moves, plan discovery with list_dir and use move_files with an explicit list of exact basenames, source directory, and destination directory. move_files preserves filenames, creates the destination directory if needed, and refuses overwrites. Never use wildcard/glob paths. Use move_path only for a single exact source-to-destination path.
 For the gui worker, write the instruction as one self-contained task in plain words and put every exact value (addresses, names, text to type) in it. A gui subgoal may use {{"checks": []}}: the GUI worker's independent reviewer model judges its final screen. The GUI worker shares the allowed root with the other workers: it can open files they created (for example an .xlsx in Excel) and save downloads or files into it. Give such paths relative to the allowed root, exactly as the checker uses them. If the gui work creates or downloads a file, add a deterministic check for that file (path_exists, or a text/xlsx check when its content is known).
@@ -200,10 +202,9 @@ PLAN_BREVITY_NOTE = ("\nKeep the plan minimal: one subgoal when one worker can d
                      "only the checks the request itself states, and no repeated assertions.")
 
 
-# The planner only emits the fields it is told about; code fills the rest. Fewer fields = fewer tokens.
-PlannerAssertion = cast(type[BaseModel], create_model(
-    "PlannerAssertion", __config__=ConfigDict(extra="forbid"),
-    **{n: (f.annotation, f) for n, f in CheckAssertion.model_fields.items() if n not in _ORCHESTRATOR_ONLY}))
+class PlannerCheckSpec(BaseModel):
+    checks: list[PlannerAssertion] = Field(default_factory=list, max_length=12)
+    rationale: str = ""
 
 
 class PlannerCheckSpec(BaseModel):
@@ -764,6 +765,13 @@ def build_graph(vm: ToolBackend | None, log: RunLog, plan_override: list[dict] |
         duplicate_move_changes = deduplicate_file_move_assertions(subgoals)
         if duplicate_move_changes:
             log.write("plan_duplicate_move_check_normalization", changes=duplicate_move_changes)
+
+        scoped = scope_sort_checks(subgoals, sort_changes)
+        if scoped:
+            log.write("plan_sort_check_scoping", changes=scoped)
+        contradictions = neutralize_contradictory_checks(subgoals)
+        if contradictions:
+            log.write("plan_contradiction", changes=contradictions)
 
         if vm is not None:      # gui-only run: no tool backend to snapshot
             # Capture exact input files before any worker starts moving them.

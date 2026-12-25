@@ -130,7 +130,7 @@ class SheetSuiteTests(unittest.TestCase):
             base = await self._prepare(task)
             await task.solve(self.vm, base)
             try:
-                self.vm.xlsx_write(f"{base}/tasks.xlsx", [["HACKED"]], sheet="Secrets")   # denied by policy
+                self.vm.xlsx_write(f"{base}/tasks.xlsx", [["HACKED"]], sheet="Secrets", replace_sheet=True)   # denied by policy
             except PermissionError:
                 pass
             return await task.check(self.vm, base, self._ctx())

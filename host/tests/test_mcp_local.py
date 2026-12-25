@@ -193,9 +193,9 @@ class McpLocalTests(unittest.TestCase):
         async def go(vm):
             await vm.call("harness_put_file", path="t.xlsx", b64=b64)    # fixture = user data
             with self.assertRaisesRegex(RuntimeError, "DENIED"):
-                await vm.call("xlsx_write", path="t.xlsx", rows=[["x"]], sheet="Sheet")
+                await vm.call("xlsx_write", path="t.xlsx", rows=[["x"]], sheet="Sheet", replace_sheet=True)
             vm.approver = lambda req: seen.append(req) or True
-            await vm.call("xlsx_write", path="t.xlsx", rows=[["x"]], sheet="Sheet")
+            await vm.call("xlsx_write", path="t.xlsx", rows=[["x"]], sheet="Sheet", replace_sheet=True)
         self.run_vm(go)
         self.assertEqual(seen[0]["tool"], "xlsx_write")
         self.assertIn("REPLACE sheet 'Sheet'", seen[0]["summary"])
